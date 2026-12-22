@@ -7,8 +7,8 @@ Working notes on bugs in the upstream code (Synthux-Academy/Spotykach), found wh
 | 1 | Synced random LFO outputs an extra value | v1.0.1 to v1.4.2 | Fixed in `259ca5f`, [PR #30](https://github.com/Synthux-Academy/Spotykach/pull/30). Test build `77639b7` runs on hardware; output not scoped |
 | 2 | Synced LFOs almost stop after an external clock reset | v1.3.1 to v1.4.2 | Open, separate task |
 | 3 | MIDI CCs on an unused channel change other controls | v1.1.0 to v1.4.2 | Fixed in `0e22457`, [PR #32](https://github.com/Synthux-Academy/Spotykach/pull/32). Bug and fix confirmed on hardware |
-| 4 | Flux clocked delay stays at 120 BPM | v1.3.1 to v1.4.2 | Open. Confirmed on hardware |
-| 5 | Flux type switch counts three types, there are two | v1.3.1 to v1.4.2 | Harmless, cleanup |
+| 4 | Flux clocked delay stays at 120 BPM | v1.3.1 to v1.4.2 | Fixed in `ee2ad89`, [PR #33](https://github.com/Synthux-Academy/Spotykach/pull/33). Bug and fix confirmed on hardware |
+| 5 | Flux type switch counts three types, there are two | v1.3.1 to v1.4.2 | Fixed in `cc36383`, [PR #33](https://github.com/Synthux-Academy/Spotykach/pull/33). Harmless cleanup |
 
 ## 1. Synced random LFO outputs an extra value
 
@@ -97,7 +97,7 @@ CC 3 sets the mix until the fader moves again, so a sweep that ends at 0 leaves 
 
 **Cause:** `set_tempo_bpm()` is declared and defined but never called, on any branch or tag. `_tempo_bpm` keeps its default of 120 (`fx.flux.cpp:12`), and `_apply_time()` works out the divisions from it (`fx.flux.cpp:54`).
 
-**Fix:** Pass the clock tempo on. The driver already calls `Deck::set_tempo()` for both decks on every 48 PPQN clock tick (`driver.cpp:125`), so the deck can hand it to its Flux:
+**Fix:** Done in `ee2ad89`, [PR #33](https://github.com/Synthux-Academy/Spotykach/pull/33). Pass the clock tempo on. The driver already calls `Deck::set_tempo()` for both decks on every 48 PPQN clock tick (`driver.cpp:125`), so the deck can hand it to its Flux:
 
 ```diff
  void Deck::set_tempo(const float value) 
@@ -107,25 +107,25 @@ CC 3 sets the mix until the fader moves again, so a sweep that ends at 0 leaves 
      if (_generator.is_speed_mode(SpeedMode::Digital) && _record_tempo > 0) {
 ```
 
-The fix also needs a clamp. The echo buffer holds 5 s (`kDelayMaxSeconds`), and `DeLine::SetDelay()` wraps a longer delay round instead of clamping it (`deline.h:47`). Below 48 BPM one bar is longer than 5 s: at 40 BPM it's 6 s, which would play as 1 s.
+The fix also needs a limit. The echo buffer holds 5 s (`kDelayMaxSeconds`), and `DeLine::SetDelay()` wraps a longer delay round instead of clamping it (`deline.h:47`). Below 48 BPM one bar is longer than 5 s: at 40 BPM it's 6 s, which would play as 1 s. The PR halves the delay until it fits, which keeps the echoes on the beat. The clock keeps the tempo at 10 BPM or above, so the loop ends.
 
 ```diff
-         case Mode::ClockedDelay: {
-             auto idx = std::round(_time_norm * (clocked_dly_kof.size() - 1));
-             auto kof = clocked_dly_kof[idx];
--            time_s = kof * (60.f / _tempo_bpm);
-+            time_s = std::min(kof * (60.f / _tempo_bpm), kDelayMaxSeconds - .001f);
+             time_s = kof * (60.f / _tempo_bpm);
++            while (time_s >= kDelayMaxSeconds) time_s *= .5f;
              break;
-         }
 ```
 
-Halving the division until it fits would keep the echoes on the beat. Vlad should decide which.
-
-With an external clock the tempo moves a little on every tick, and `set_tempo_bpm()` only skips changes under 0.002 BPM. The clocked delay's 10 ms lag smooths this, but listen for a wobble in the echoes with a jittery MIDI clock.
+The PR offers Vlad capping at 5 s instead, if he'd rather keep the length than the beat.
 
 **Evidence:** Found by reading the code while working on the manual. Confirmed on hardware with v1.4.2: changing the tempo doesn't change the echo spacing.
 
-**To check on hardware:** With the fix, set the clocked delay to 1/4 and switch between 60 and 180 BPM. The echoes should go from 1 s to 0.33 s apart. Then set one bar (`pitch` fully right) at 40 BPM: the echoes should come about 5 s apart, not 1 s.
+**Tested on the computer:** The real `Flux` code, a click through the clocked delay at feedback 0. The first echo came at 1, 0.5 and 0.33 s for a 1/4 at 60, 120 and 180 BPM, 4.8 s for one bar at 50 BPM, and 3 s for one bar at 40 and at 10 BPM. Without the halving, those last two came at 1 s and 4 s.
+
+**Tested on hardware:** On `cc36383`, deck A in Slice through the clocked delay, with MIDI clock sent from the computer over USB:
+
+- 1/4 at 60 BPM, then 180 BPM: echoes 1 s apart, then 0.33 s.
+- One bar (`pitch` fully right) at 40 BPM: echoes about 3 s apart.
+- 120 BPM with each pulse up to ±1 ms, then ±2 ms off the grid: the echoes stayed steady, with no wobble. `set_tempo_bpm()` skips changes under 0.002 BPM, and the clocked delay's 10 ms lag smooths the rest.
 
 ## 5. Flux type switch counts three types, there are two
 
@@ -135,7 +135,7 @@ With an external clock the tempo moves a little on every tick, and `set_tempo_bp
 
 **Cause:** `mode_count` is 3, but the array lists two modes. As `mode_count` isn't a constant, `modes` is a variable-length array, a GCC extension in C++. GCC fills the third element with 0, which is `Mode::FreeDelay`, so from `ClockedDelay` the loop still lands on `FreeDelay`. It works by luck, not by design.
 
-**Fix:** Count the real modes, as `Grit::switch_mode()` does:
+**Fix:** Done in `cc36383`, [PR #33](https://github.com/Synthux-Academy/Spotykach/pull/33). Count the real modes, as `Grit::switch_mode()` does:
 
 ```diff
 -    auto mode_count = 3;
@@ -144,4 +144,4 @@ With an external clock the tempo moves a little on every tick, and `set_tempo_bp
 +    static constexpr Mode modes[mode_count] = { Mode::FreeDelay, Mode::ClockedDelay };
 ```
 
-**Evidence:** Found by reading the code while working on the manual.
+**Evidence:** Found by reading the code while working on the manual. MSVC refuses to compile the old code ("expression did not evaluate to a constant"). With the fix, the switch went from the tape delay to the clocked delay on hardware, and in the computer test back to the tape delay.
