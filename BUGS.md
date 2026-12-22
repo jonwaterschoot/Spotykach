@@ -1,0 +1,142 @@
+# Bugs found in the firmware
+
+Working notes on bugs in the upstream code (Synthux-Academy/Spotykach), found while working on other features. Line numbers refer to `main` at `010b7f8` (v1.4.2).
+
+| # | Bug | Present in | Status |
+|---|---|---|---|
+| 1 | Synced random LFO outputs an extra value | v1.0.1 to v1.4.2 | Fixed in `259ca5f`, [PR #30](https://github.com/Synthux-Academy/Spotykach/pull/30). Test build `77639b7` runs on hardware; output not scoped |
+| 2 | Synced LFOs almost stop after an external clock reset | v1.3.1 to v1.4.2 | Open, separate task |
+| 3 | MIDI CCs on an unused channel change other controls | v1.1.0 to v1.4.2 | Open |
+| 4 | Flux clocked delay stays at 120 BPM | v1.3.1 to v1.4.2 | Open. Confirmed on hardware |
+| 5 | Flux type switch counts three types, there are two | v1.3.1 to v1.4.2 | Harmless, cleanup |
+
+## 1. Synced random LFO outputs an extra value
+
+**Where:** `src/core/random.lfo.h:18`, `RandomLFO::reset()`
+
+**What happens:** With the deck A mod switch on random and clock sync on (Alt + Cycle), the CV sometimes jumps to one random value and 1 to 2 ms later to another. The first one is a glitch. Free-running, the LFO is fine.
+
+**Cause:** In sync the clock resets the LFO once per cycle, right around the moment its phase wraps. If the wrap comes first, the LFO has already taken its new value. `reset()` then clears `_flip`, so the next sample counts as another new step and takes a second value.
+
+**Fix:** Leave `_flip` alone.
+
+```diff
+-    void reset() { _phase = 0; _flip = false; }
++    void reset() { _phase = 0; }
+```
+
+If the reset comes first, `_flip` still belongs to the second half of the cycle, so the new value is taken as before.
+
+**How often:** Simulated on the computer with the firmware's own clock, divider and LFO code, 6 tempos from 87 to 174 BPM and 4 sync divisions:
+
+| Clock | Cycles with an extra value | Average length |
+|---|---|---|
+| Internal | 26 to 30 % | 1.0 to 1.1 ms |
+| MIDI, ±0.5 ms jitter | 38 to 40 % | 1.2 to 1.3 ms |
+| Either, with the fix | 0 % | |
+
+**To check on hardware:** Scope the deck A mod output with random and sync on, before and after the fix.
+
+## 2. Synced LFOs almost stop after an external clock reset
+
+**Where:** `src/core/driver.cpp:163`, `Driver::_divider_reset_counts()`
+
+**What happens:** With an external clock (TS4 or MIDI), a reset such as MIDI Start can slow clock-synced LFOs to a near stop until the next 1/16 note. It only happens when the reset arrives within 4 ms after a clock pulse that isn't on a key tick. Both decks are affected.
+
+**Cause:** Two arguments are swapped. The signature is `_send_tick(is_common_tick, is_quarter, tempo)`, but the call passes the tempo second. `is_quarter` still ends up true, and the tempo becomes 1 BPM.
+
+**Fix:**
+
+```diff
+-        _send_tick(true, _clock.tempo(), true);
++        _send_tick(true, true, _clock.tempo());
+```
+
+**Evidence:** Found by reading the code. Not simulated or reproduced on hardware yet.
+
+## 3. MIDI CCs on an unused channel change other controls
+
+**Where:** `src/ui/core.midi.cpp:143`, `CoreMIDI::_process_cc()`
+
+**What happens:** A CC on a channel that neither deck listens to (by default anything but 1 and 2) still reaches the deck controls. Instead of being ignored, it changes something else:
+
+| CC | Effect in a v1.4.2 build |
+|---|---|
+| 3 (Crossfade) | Works from any channel, as it has no deck |
+| 85, 86 (Fwd, Rev) | Toggles recording on deck A: external for 85, internal for 86 |
+| 14, 15 (Rec) | Resets all controls to their power-on values, tempo to 120 BPM |
+| 20–28, 89, 90, 103, 104, 106–109 | Sets another control, mostly on deck A: CC 20 (Start) sets Offset, CC 90 (Glow) the click mix |
+| 102, 105 (Grit on, Flux on) | Writes about 5 KB past the decks, into the UI's LED ring data |
+
+Other CC numbers are ignored, as they should be. In v1.1.0 only the record and play CCs were affected. The control CCs followed in v1.2.0.
+
+**Cause:** When the channel matches neither deck, `ref` stays `Deck::Count` (2). Unlike `_process_note_on()`, `_process_cc()` doesn't drop the event. It passes `ref` on to `_on_cc`, `_on_play` and `_on_record`, which index arrays that hold only A and B (`_pos`, `_ply_cue`, `_rec_cue` and so on) and call `_core.deck(ref)`. Index 2 is the next member in memory: `_ply_cue[2]` is `_rec_cue[0]`, `_rec_cue[2]` is the UI `_state`, `_pos[2]` is `_pos_offset[0]`, `_mod_amp[2]` is `_click_mix`.
+
+**Fix:** Drop the CC when no deck matches, except CC 3. Vlad should decide whether CC 3 stays channel-free.
+
+```diff
+     if (event.channel == c.midi_channel(Deck::A)) ref = Deck::A;
+     else if (event.channel == c.midi_channel(Deck::B)) ref = Deck::B;
++    if (ref == Deck::Count && event.control_number != CC::CrossFade) return;
+```
+
+**Evidence:** Found by reading the code while working on the manual. The effects come from member offsets measured with the firmware compiler (arm-none-eabi-g++ 10.2) on a v1.4.2 build. It's undefined behaviour, so another build can hit other targets. Not reproduced on hardware yet.
+
+**To check on hardware:** With the decks on channels 1 and 2, send CC 85 with value 127 on channel 3. Deck A should start recording. With the fix, nothing happens, and CC 3 on channel 3 still moves the crossfade.
+
+## 4. Flux clocked delay stays at 120 BPM
+
+**Where:** `src/core/fx/fx.flux.cpp:109`, `Flux::set_tempo_bpm()`
+
+**What happens:** The clocked delay (Flux's second type, `flux` + `tap`) spaces its echoes as if the tempo were always 120 BPM. A 1/4 is always 0.5 s, whatever the internal, tap or external tempo.
+
+**Cause:** `set_tempo_bpm()` is declared and defined but never called, on any branch or tag. `_tempo_bpm` keeps its default of 120 (`fx.flux.cpp:12`), and `_apply_time()` works out the divisions from it (`fx.flux.cpp:54`).
+
+**Fix:** Pass the clock tempo on. The driver already calls `Deck::set_tempo()` for both decks on every 48 PPQN clock tick (`driver.cpp:125`), so the deck can hand it to its Flux:
+
+```diff
+ void Deck::set_tempo(const float value) 
+ {
+     _tempo = value;
++    _fx.flux().set_tempo_bpm(value);
+     if (_generator.is_speed_mode(SpeedMode::Digital) && _record_tempo > 0) {
+```
+
+The fix also needs a clamp. The echo buffer holds 5 s (`kDelayMaxSeconds`), and `DeLine::SetDelay()` wraps a longer delay round instead of clamping it (`deline.h:47`). Below 48 BPM one bar is longer than 5 s: at 40 BPM it's 6 s, which would play as 1 s.
+
+```diff
+         case Mode::ClockedDelay: {
+             auto idx = std::round(_time_norm * (clocked_dly_kof.size() - 1));
+             auto kof = clocked_dly_kof[idx];
+-            time_s = kof * (60.f / _tempo_bpm);
++            time_s = std::min(kof * (60.f / _tempo_bpm), kDelayMaxSeconds - .001f);
+             break;
+         }
+```
+
+Halving the division until it fits would keep the echoes on the beat. Vlad should decide which.
+
+With an external clock the tempo moves a little on every tick, and `set_tempo_bpm()` only skips changes under 0.002 BPM. The clocked delay's 10 ms lag smooths this, but listen for a wobble in the echoes with a jittery MIDI clock.
+
+**Evidence:** Found by reading the code while working on the manual. Confirmed on hardware with v1.4.2: changing the tempo doesn't change the echo spacing.
+
+**To check on hardware:** With the fix, set the clocked delay to 1/4 and switch between 60 and 180 BPM. The echoes should go from 1 s to 0.33 s apart. Then set one bar (`pitch` fully right) at 40 BPM: the echoes should come about 5 s apart, not 1 s.
+
+## 5. Flux type switch counts three types, there are two
+
+**Where:** `src/core/fx/fx.flux.cpp:82`, `Flux::switch_mode()`
+
+**What happens:** Nothing you can hear. `flux` + `tap` switches between the tape and the clocked delay as it should.
+
+**Cause:** `mode_count` is 3, but the array lists two modes. As `mode_count` isn't a constant, `modes` is a variable-length array, a GCC extension in C++. GCC fills the third element with 0, which is `Mode::FreeDelay`, so from `ClockedDelay` the loop still lands on `FreeDelay`. It works by luck, not by design.
+
+**Fix:** Count the real modes, as `Grit::switch_mode()` does:
+
+```diff
+-    auto mode_count = 3;
+-    Mode modes[mode_count] = { Mode::FreeDelay, Mode::ClockedDelay };
++    static constexpr auto mode_count = 2;
++    static constexpr Mode modes[mode_count] = { Mode::FreeDelay, Mode::ClockedDelay };
+```
+
+**Evidence:** Found by reading the code while working on the manual.
