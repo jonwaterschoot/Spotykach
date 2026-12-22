@@ -6,7 +6,7 @@ Working notes on bugs in the upstream code (Synthux-Academy/Spotykach), found wh
 |---|---|---|---|
 | 1 | Synced random LFO outputs an extra value | v1.0.1 to v1.4.2 | Fixed in `259ca5f`, [PR #30](https://github.com/Synthux-Academy/Spotykach/pull/30). Test build `77639b7` runs on hardware; output not scoped |
 | 2 | Synced LFOs almost stop after an external clock reset | v1.3.1 to v1.4.2 | Open, separate task |
-| 3 | MIDI CCs on an unused channel change other controls | v1.1.0 to v1.4.2 | Open |
+| 3 | MIDI CCs on an unused channel change other controls | v1.1.0 to v1.4.2 | Fixed in `0e22457`, [PR #32](https://github.com/Synthux-Academy/Spotykach/pull/32). Bug and fix confirmed on hardware |
 | 4 | Flux clocked delay stays at 120 BPM | v1.3.1 to v1.4.2 | Open. Confirmed on hardware |
 | 5 | Flux type switch counts three types, there are two | v1.3.1 to v1.4.2 | Harmless, cleanup |
 
@@ -72,7 +72,7 @@ Other CC numbers are ignored, as they should be. In v1.1.0 only the record and p
 
 **Cause:** When the channel matches neither deck, `ref` stays `Deck::Count` (2). Unlike `_process_note_on()`, `_process_cc()` doesn't drop the event. It passes `ref` on to `_on_cc`, `_on_play` and `_on_record`, which index arrays that hold only A and B (`_pos`, `_ply_cue`, `_rec_cue` and so on) and call `_core.deck(ref)`. Index 2 is the next member in memory: `_ply_cue[2]` is `_rec_cue[0]`, `_rec_cue[2]` is the UI `_state`, `_pos[2]` is `_pos_offset[0]`, `_mod_amp[2]` is `_click_mix`.
 
-**Fix:** Drop the CC when no deck matches, except CC 3. Vlad should decide whether CC 3 stays channel-free.
+**Fix:** Drop the CC when no deck matches, except CC 3. Done in `0e22457`, [PR #32](https://github.com/Synthux-Academy/Spotykach/pull/32). The PR asks Vlad whether CC 3 should stay channel-free.
 
 ```diff
      if (event.channel == c.midi_channel(Deck::A)) ref = Deck::A;
@@ -80,9 +80,14 @@ Other CC numbers are ignored, as they should be. In v1.1.0 only the record and p
 +    if (ref == Deck::Count && event.control_number != CC::CrossFade) return;
 ```
 
-**Evidence:** Found by reading the code while working on the manual. The effects come from member offsets measured with the firmware compiler (arm-none-eabi-g++ 10.2) on a v1.4.2 build. It's undefined behaviour, so another build can hit other targets. Not reproduced on hardware yet.
+**Evidence:** Found by reading the code while working on the manual. The effects come from member offsets measured with the firmware compiler (arm-none-eabi-g++ 10.2) on a v1.4.2 build. It's undefined behaviour, so another build can hit other targets.
 
-**To check on hardware:** With the decks on channels 1 and 2, send CC 85 with value 127 on channel 3. Deck A should start recording. With the fix, nothing happens, and CC 3 on channel 3 still moves the crossfade.
+**Tested on hardware:** Over USB MIDI, with the decks on channels 1 and 2:
+
+- On test build `77639b7`, which doesn't have the fix: CC 85 = 127 on channel 3 armed recording on deck A. Rec flashed, waiting for sound.
+- On `0e22457`: the same CC did nothing. A CC 3 sweep on channel 3 still moved the crossfade from A to B and back.
+
+CC 3 sets the mix until the fader moves again, so a sweep that ends at 0 leaves the mix on deck A even with the fader in the middle. That's how v1.4.2 already works.
 
 ## 4. Flux clocked delay stays at 120 BPM
 
