@@ -5,7 +5,7 @@ Working notes on bugs in the upstream code (Synthux-Academy/Spotykach), found wh
 | # | Bug | Present in | Status |
 |---|---|---|---|
 | 1 | Synced random LFO outputs an extra value | v1.0.1 to v1.4.2 | Fixed in `259ca5f`, [PR #30](https://github.com/Synthux-Academy/Spotykach/pull/30). Test build `77639b7` runs on hardware; output not scoped |
-| 2 | Synced LFOs almost stop after an external clock reset | v1.3.1 to v1.4.2 | Open, separate task |
+| 2 | Synced LFOs almost stop after an external clock reset | v1.3.1 to v1.4.2 | Fixed in `49bf210`, [PR #34](https://github.com/Synthux-Academy/Spotykach/pull/34). Bug and fix confirmed on hardware |
 | 3 | MIDI CCs on an unused channel change other controls | v1.1.0 to v1.4.2 | Fixed in `0e22457`, [PR #32](https://github.com/Synthux-Academy/Spotykach/pull/32). Bug and fix confirmed on hardware |
 | 4 | Flux clocked delay stays at 120 BPM | v1.3.1 to v1.4.2 | Fixed in `ee2ad89`, [PR #33](https://github.com/Synthux-Academy/Spotykach/pull/33). Bug and fix confirmed on hardware |
 | 5 | Flux type switch counts three types, there are two | v1.3.1 to v1.4.2 | Fixed in `cc36383`, [PR #33](https://github.com/Synthux-Academy/Spotykach/pull/33). Harmless cleanup |
@@ -45,14 +45,23 @@ If the reset comes first, `_flip` still belongs to the second half of the cycle,
 
 **Cause:** Two arguments are swapped. The signature is `_send_tick(is_common_tick, is_quarter, tempo)`, but the call passes the tempo second. `is_quarter` still ends up true, and the tempo becomes 1 BPM.
 
-**Fix:**
+**Fix:** Done in `49bf210`, [PR #34](https://github.com/Synthux-Academy/Spotykach/pull/34).
 
 ```diff
 -        _send_tick(true, _clock.tempo(), true);
 +        _send_tick(true, true, _clock.tempo());
 ```
 
-**Evidence:** Found by reading the code. Not simulated or reproduced on hardware yet.
+**Evidence:** Found by reading the code while working on the random LFO fix.
+
+**How often:** More than the 4 ms suggests. Many DAWs and sequencers keep sending clock while stopped, so a Start often lands right after a pulse. The firmware handles MIDI once per 2 ms audio block, and a Start before the clock pulses of the same block. A Start sent together with a pulse therefore misses the window. One about 2 ms after the pulse hits it.
+
+**Tested on hardware:** Deck A's mod output, a square LFO synced at 1/32 (Alt + Cycle fully right, Cycle LED turquoise), patched into deck A's gate in, so each LFO cycle triggers a slice. Deck A stopped, in mono Slice. MIDI clock at 20 BPM from the computer over USB, with a MIDI Start every 5 s, 2 to 3 ms after a pulse halfway between 1/16 notes. `mid_ps_a` and `mid_ps_b` at 0, so a Start only reset the clock:
+
+- On `0e22457`, which doesn't have the fix: almost every Start was followed by a gap in the hits. One gap between pauses was about twice as long, probably a Start that missed the window.
+- On `49bf210`: the hits stayed steady through all 11 Starts.
+
+With MIDI play/stop on, the test doesn't work. A MIDI Stop runs `Deck::_stop()`, which cuts every sounding voice, so it leaves a gap with or without the fix.
 
 ## 3. MIDI CCs on an unused channel change other controls
 
